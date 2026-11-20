@@ -2,19 +2,31 @@
 
 One window for every Claude Code session on this machine, styled like claude.ai.
 
-## Install / open
+## Install
+
+On any Linux computer, run:
 
 ```bash
-./run.sh
+curl -fsSL https://raw.githubusercontent.com/waseem-collab/claude-hub/main/install.sh | bash
 ```
 
-The first time, this installs dependencies, builds the desktop app and adds **Claude Hub** to
-your app launcher, then opens it. Afterwards it just opens the app, rebuilding first if you've
-changed the code. You can also open it from the launcher; there's no terminal step.
+The installer checks the computer and sets up whatever is missing, then builds the app, adds
+**Claude Hub** to your app launcher, test-launches it and opens it:
+
+- **Checks** Linux on x86-64/ARM64, about 1.5 GB of free space, a desktop session, and curl/wget.
+- **Node.js 18+:** uses yours, or downloads a private copy (checksum-verified, no admin rights).
+- **Claude Code:** installs it with Anthropic's official installer if missing, and offers to sign in.
+- **System libraries** the app window needs: installs any that are missing with apt, dnf, pacman
+  or zypper. This asks for your password.
+- **Sandbox:** on systems that restrict Electron's sandbox (Ubuntu 23.10+), sets up the sandbox
+  helper (asks for your password) or falls back to `--no-sandbox`.
+
+Running it again updates Claude Hub and only rebuilds when something changed. From a checkout,
+`./run.sh` does the same thing. Options: `--yes` (don't ask), `--no-open`, `--force` (rebuild).
+The full log is at `~/.local/share/claude-hub/install.log`.
 
 The app runs its own server and stops it when you quit. It opens at login by default (press Alt
-for the menu → Claude Hub → Open at login). When a reply finishes while the window is in the
-background, you get a desktop notification.
+for the menu → Claude Hub → Open at login).
 
 Other ways to run it:
 
@@ -23,8 +35,6 @@ Other ways to run it:
 npm start           # desktop window straight from the source folder, no install
 node server.js      # just the server, at http://localhost:4777
 ```
-
-Needs Node 18+ and the `claude` CLI.
 
 ## What it does
 

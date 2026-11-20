@@ -118,6 +118,7 @@
     <footer id="composer-wrap">
       <div id="banner" hidden></div>
       <div id="perm-area"></div>
+      <div id="quick-row" aria-label="Quick messages"></div>
       <form id="composer" autocomplete="off">
         <div id="attach-tray" hidden></div>
         <textarea id="input" rows="1" placeholder="How can I help you today?"></textarea>
@@ -141,12 +142,31 @@
             </label>
           </div>
           <div class="composer-right">
+            <label class="chip-select model-pick effort-pick" title="Effort: how hard Claude thinks">
+              <svg viewBox="0 0 20 20" width="14" height="14"><path d="M3.5 13.5a6.5 6.5 0 1 1 13 0" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/><path d="M10 13.5l3-4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/><circle cx="10" cy="13.5" r="1.1" fill="currentColor"/></svg>
+              <select id="effort" aria-label="Effort" data-title="Effort">
+                <option value="" data-desc="Whatever Claude Code is set to">Effort</option>
+                <option value="low" data-desc="Quick answers, fewest tokens">Low</option>
+                <option value="medium" data-desc="Balanced">Medium</option>
+                <option value="high" data-desc="Thorough">High</option>
+                <option value="xhigh" data-desc="Best for most coding work">Extra high</option>
+                <option value="max" data-desc="Deepest thinking, most tokens">Max</option>
+              </select>
+            </label>
             <label class="chip-select model-pick" title="Model">
               <select id="model" aria-label="Model" data-title="Model">
                 <option value="" data-desc="Whatever Claude Code is set to">Default model</option>
-                <option value="opus" data-desc="Most capable">Opus</option>
-                <option value="sonnet" data-desc="Fast and capable">Sonnet</option>
-                <option value="haiku" data-desc="Fastest, lightest">Haiku</option>
+                <option value="claude-fable-5-1" data-desc="Most capable model · $10 / $50 per M tokens">Fable 5.1</option>
+                <option value="claude-fable-5" data-desc="Previous Fable · $10 / $50">Fable 5</option>
+                <option value="claude-opus-5-5" data-desc="Latest Opus · $4 / $20">Opus 5.5</option>
+                <option value="claude-opus-5" data-desc="$5 / $25">Opus 5</option>
+                <option value="claude-opus-4-8" data-desc="$5 / $25">Opus 4.8</option>
+                <option value="claude-opus-4-7" data-desc="$5 / $25">Opus 4.7</option>
+                <option value="claude-opus-4-6" data-desc="$5 / $25">Opus 4.6</option>
+                <option value="claude-sonnet-5-5" data-desc="Latest Sonnet: fast and capable · $2 / $10">Sonnet 5.5</option>
+                <option value="claude-sonnet-5" data-desc="$2 / $10">Sonnet 5</option>
+                <option value="claude-sonnet-4-6" data-desc="$3 / $15">Sonnet 4.6</option>
+                <option value="claude-haiku-4-5" data-desc="Fastest, lightest · $1 / $5">Haiku 4.5</option>
               </select>
             </label>
             <button type="submit" id="send" class="send" aria-label="Send" disabled>
@@ -167,6 +187,41 @@
   <h3></h3>
   <p></p>
   <div class="confirm-actions"><button type="button" class="btn" data-cancel>Cancel</button><button type="button" data-ok></button></div>
+</dialog>
+
+<dialog id="folder-gone" class="folder-gone">
+  <h3>This chat's folder is gone</h3>
+  <p><code class="fg-path"></code> no longer exists. Where should Claude run this chat?</p>
+  <div class="choice-opts">
+    <button type="button" data-act="nearest" class="opt">
+      <b>Run in the nearest folder</b>
+      <span class="fg-nearest"></span>
+    </button>
+    <div class="opt fg-other" role="group" aria-label="Use a different folder">
+      <b>Use a different folder</b>
+      <span>For example, where you moved the project.</span>
+      <div class="fg-row"><input class="fi fg-input" list="fg-dirs" spellcheck="false" autocomplete="off" placeholder="~/Documents/my-project"><button type="button" data-act="path" class="btn accent">Use</button></div>
+      <datalist id="fg-dirs"></datalist>
+      <small class="fg-err" hidden></small>
+    </div>
+    <button type="button" data-act="delete" class="opt danger-opt">
+      <b>Delete this chat</b>
+      <span>Moves it to your Trash.</span>
+    </button>
+  </div>
+  <div class="choice-foot"><button type="button" data-act="" class="ghost-btn">Cancel</button></div>
+</dialog>
+
+<dialog id="quick-dialog" class="quick-dialog">
+  <h3 class="qd-title">Quick message</h3>
+  <p>Clicking the bubble sends this text into this chat.</p>
+  <textarea class="fi qd-text" rows="4" placeholder="e.g. Continue, run the tests and fix anything that fails"></textarea>
+  <div class="qd-actions">
+    <button type="button" class="btn danger qd-delete">Delete</button>
+    <span class="qd-spacer"></span>
+    <button type="button" class="btn qd-cancel">Cancel</button>
+    <button type="button" class="btn accent qd-save">Save</button>
+  </div>
 </dialog>
 
 <dialog id="choice">

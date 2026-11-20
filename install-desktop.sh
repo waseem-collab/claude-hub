@@ -6,11 +6,17 @@ SRC=dist/linux-unpacked
 [ -x "$SRC/claude-hub" ] || { echo "Build first: npm run build"; exit 1; }
 
 DEST="$HOME/.local/opt/claude-hub"
+FLAGS="${CLAUDE_HUB_FLAGS:-}"   # e.g. --no-sandbox, decided by install.sh
 APPS="$HOME/.local/share/applications"
 ICONS="$HOME/.local/share/icons/hicolor"
 
-mkdir -p "$DEST" "$APPS"
-rsync -a --delete "$SRC/" "$DEST/"
+mkdir -p "$APPS" "$(dirname "$DEST")"
+# replace the app folder, keeping install.sh's notes (.flags, .source-hash)
+KEEP="$(mktemp -d)"
+for f in .flags .source-hash; do [ -f "$DEST/$f" ] && cp "$DEST/$f" "$KEEP/"; done
+rm -rf "$DEST.new" && cp -a "$SRC" "$DEST.new" && rm -rf "$DEST" && mv "$DEST.new" "$DEST"
+cp -a "$KEEP/." "$DEST/" 2>/dev/null || true
+rm -rf "$KEEP"
 for s in 32 48 64 128 256 512; do
   mkdir -p "$ICONS/${s}x${s}/apps"
   cp "electron/icons/$s.png" "$ICONS/${s}x${s}/apps/claude-hub.png"
@@ -22,7 +28,7 @@ Type=Application
 Name=Claude Hub
 GenericName=Claude Code sessions
 Comment=All your Claude Code sessions in one window
-Exec="$DEST/claude-hub" %U
+Exec="$DEST/claude-hub"${FLAGS:+ $FLAGS} %U
 Icon=claude-hub
 Terminal=false
 Categories=Development;
@@ -32,7 +38,7 @@ DESKTOP
 
 # keep an existing "open at login" entry pointing at the installed copy
 AUTO="${XDG_CONFIG_HOME:-$HOME/.config}/autostart/claude-hub.desktop"
-[ -f "$AUTO" ] && sed -i "s#^Exec=.*#Exec=\"$DEST/claude-hub\"#; s#^Icon=.*#Icon=claude-hub#" "$AUTO"
+[ -f "$AUTO" ] && sed -i "s#^Exec=.*#Exec=\"$DEST/claude-hub\"${FLAGS:+ $FLAGS}#; s#^Icon=.*#Icon=claude-hub#" "$AUTO"
 
 update-desktop-database "$APPS" >/dev/null 2>&1 || true
 gtk-update-icon-cache -q "$ICONS" >/dev/null 2>&1 || true

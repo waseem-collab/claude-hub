@@ -18,16 +18,59 @@ const PROJECTS_DIR = path.join(CLAUDE_DIR, 'projects');
 const REGISTRY_DIR = path.join(CLAUDE_DIR, 'sessions');
 const PUBLIC_DIR = path.join(__dirname, 'public');
 
-const CLAUDE_BIN = process.env.CLAUDE_BIN || findClaude();
+let CLAUDE_BIN = process.env.CLAUDE_BIN || findClaude();
+
+// Nearest existing folder at or above `dir` (home if none).
+function existingDir(dir) {
+  let d = path.resolve(String(dir || os.homedir()));
+  for (;;) {
+    try { if (fs.statSync(d).isDirectory()) return d; } catch { /* missing */ }
+    const up = path.dirname(d);
+    if (up === d) return os.homedir();
+    d = up;
+  }
+}
+
+// Claude Code updates itself by replacing ~/.local/bin/claude; for a moment the path can be
+// missing or point at a removed version. Look it up again whenever the known path is gone.
+function claudeBin() {
+  try { fs.accessSync(CLAUDE_BIN, fs.constants.X_OK); return CLAUDE_BIN; } catch { /* moved or mid-update */ }
+  if (!process.env.CLAUDE_BIN) {
+    const found = findClaude();
+    if (found !== 'claude') CLAUDE_BIN = found;
+  }
+  return CLAUDE_BIN;
+}
 const HOST_IDLE_MS = 30 * 60 * 1000;
 const CONFIG_DIR = path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config'), 'claude-hub');
 const CONNECTIONS_FILE = path.join(CONFIG_DIR, 'connections.json');
 const TITLES_FILE = path.join(CONFIG_DIR, 'titles.json');
 const UPLOAD_DIR = path.join(process.env.XDG_CACHE_HOME || path.join(os.homedir(), '.cache'), 'claude-hub', 'uploads');
 const UPLOAD_MAX = 100 * 1024 * 1024;
+const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
+const effortOf = v => (EFFORTS.includes(v) ? v : null);
 
 // Chat names set from the hub. Also written into the transcript, but kept here so a rename
 // survives even when that line scrolls out of the part of a big transcript we read.
+// Folder chosen for a chat whose original folder was moved or deleted (chat id -> path).
+const FOLDERS_FILE = path.join(CONFIG_DIR, 'folders.json');
+let folderFor = {};
+try { folderFor = JSON.parse(fs.readFileSync(FOLDERS_FILE, 'utf8')); } catch { folderFor = {}; }
+function saveFolders() {
+  fs.mkdirSync(CONFIG_DIR, { recursive: true, mode: 0o700 });
+  fs.writeFileSync(FOLDERS_FILE, JSON.stringify(folderFor, null, 2), { mode: 0o600 });
+}
+const isDir = d => { try { return fs.statSync(d).isDirectory(); } catch { return false; } };
+
+// Quick-message bubbles, per chat (chat id -> [text]); '_new' is the New chat screen's set.
+const QUICK_FILE = path.join(CONFIG_DIR, 'quick.json');
+let quick = {};
+try { quick = JSON.parse(fs.readFileSync(QUICK_FILE, 'utf8')); } catch { quick = {}; }
+function saveQuick() {
+  fs.mkdirSync(CONFIG_DIR, { recursive: true, mode: 0o700 });
+  fs.writeFileSync(QUICK_FILE, JSON.stringify(quick, null, 2), { mode: 0o600 });
+}
+
 let titles = {};
 try { titles = JSON.parse(fs.readFileSync(TITLES_FILE, 'utf8')); } catch { titles = {}; }
 function saveTitles() {
@@ -396,13 +439,14 @@ function sessionList() {
       id,
       title: (host && host.temp && (titles[id] || host.title)) || titles[id] || m.title || (term && term.name) || 'New conversation',
       pinned: pins.includes(id) ? pins.length - pins.indexOf(id) : 0,
-      cwd: m.cwd || (term && term.cwd) || (host && host.cwd) || null,
+      cwd: folderFor[id] || m.cwd || (term && term.cwd) || (host && host.cwd) || null,
+      folderMissing: !host && !term && !!(folderFor[id] || m.cwd) && !isDir(folderFor[id] || m.cwd),
       mtime: m.mtimeMs || (term && term.startedAt) || Date.now(),
       created: m.created || (host && host.createdAt) || (term && term.startedAt) || m.mtimeMs || Date.now(),
       permissionMode: m.permissionMode,
       model: m.model,
       terminal: term ? { pid: term.pid, status: term.status, name: term.name } : null,
-      hosted: host ? { status: host.status, permissionMode: host.permissionMode, model: host.model, temporary: host.temp } : null,
+      hosted: host ? { status: host.status, permissionMode: host.permissionMode, model: host.model, effort: host.effort, temporary: host.temp } : null,
     });
   }
   list.sort((a, b) => b.mtime - a.mtime);
@@ -521,7 +565,7 @@ function generateTitle(convo) {
     const prompt = `Here is the start of a conversation between a user and Claude Code.\n\n${convo}\n\n` +
       'Write a short title for this conversation: 3 to 6 words, sentence case, no quotes, no trailing period. ' +
       'Describe the task, not the greeting. Reply with the title only.';
-    const p = spawn(CLAUDE_BIN, ['-p', '--model', 'haiku', '--no-session-persistence', '--tools', '', '--output-format', 'text'],
+    const p = spawn(claudeBin(), ['-p', '--model', 'haiku', '--no-session-persistence', '--tools', '', '--output-format', 'text'],
       { cwd: os.homedir(), env: process.env, stdio: ['pipe', 'pipe', 'ignore'] });
     let out = '';
     const timer = setTimeout(() => p.kill(), 60000);
@@ -578,7 +622,7 @@ function backfillTitles() {
 const hosts = new Map(); // sessionId -> Host
 
 class Host {
-  constructor({ id, cwd, resume, fork, permissionMode, model, temporary }) {
+  constructor({ id, cwd, resume, fork, permissionMode, model, effort, temporary }) {
     this.id = id;
     // Temporary chats are never written to disk; their transcript lives only in this.items.
     this.temp = !!temporary;
@@ -588,6 +632,7 @@ class Host {
     this.cwd = cwd;
     this.permissionMode = permissionMode || 'manual';
     this.model = model || null;
+    this.effort = effortOf(effort);
     this.status = 'starting';
     this.pending = new Map(); // permission requests
     this.lastActive = Date.now();
@@ -601,14 +646,35 @@ class Host {
     // uploaded files live outside the project; let Claude read them without a prompt
     args.push('--add-dir', UPLOAD_DIR);
     if (model) args.push('--model', model);
+    if (this.effort) args.push('--effort', this.effort);
     const extra = launchConfig();
     args.push(...extra.args);
     this.configVersion = configVersion;
     this.forking = !!fork;
-    this.proc = spawn(CLAUDE_BIN, args, { cwd, env: { ...process.env, ...extra.env }, stdio: ['pipe', 'pipe', 'pipe'] });
-    this.exited = new Promise(r => this.proc.on('exit', r));
+    this.spawnArgs = args;
+    // The chat's folder may have been moved or deleted since it started. Claude can still resume the
+    // chat from anywhere, so run it from the nearest folder that still exists.
+    const runDir = existingDir(cwd);
+    if (runDir !== cwd) {
+      this.movedFrom = cwd;
+      setTimeout(() => this.emit({ t: 'notice', message: `${cwd} no longer exists, so Claude is running in ${runDir}` }), 300);
+    }
+    this.cwd = runDir;
+    this.spawnOpts = { cwd: runDir, env: { ...process.env, ...extra.env }, stdio: ['pipe', 'pipe', 'pipe'] };
+    this.outbox = []; // lines written before claude answered, resent if it has to be relaunched
+    this.answered = false;
+    this.launchTries = 0;
+    this.exited = new Promise(r => { this.resolveExit = r; });
+    this.launch();
+  }
+
+  launch() {
+    const proc = spawn(claudeBin(), this.spawnArgs, this.spawnOpts);
+    this.proc = proc;
     let buf = '';
-    this.proc.stdout.on('data', d => {
+    proc.stdout.on('data', d => {
+      if (proc !== this.proc) return;
+      this.answered = true;
       buf += d.toString('utf8');
       let i;
       while ((i = buf.indexOf('\n')) >= 0) {
@@ -619,23 +685,48 @@ class Host {
         try { this.handle(evt); } catch (e) { console.error('host event error', e); }
       }
     });
-    this.proc.stderr.on('data', d => { this.stderr = (this.stderr + d.toString()).slice(-4000); });
-    this.proc.on('error', e => this.emit({ t: 'error', message: `Could not start claude: ${e.message}` }));
-    this.proc.on('exit', code => {
-      this.status = 'exited';
-      if (code && code !== 0 && code !== 143) this.emit({ t: 'error', message: `claude exited (code ${code}). ${this.stderr.trim().split('\n').slice(-3).join(' ')}` });
-      for (const id of this.pending.keys()) this.emit({ t: 'perm_done', requestId: id });
-      this.pending.clear();
-      this.emit({ t: 'status', state: 'exited' });
-      if (hosts.get(this.id) === this) hosts.delete(this.id);
-      broadcastSessions(true);
+    proc.stderr.on('data', d => { if (proc === this.proc) this.stderr = (this.stderr + d.toString()).slice(-4000); });
+    proc.stdin.on('error', () => { /* process gone; handled by 'error'/'exit' */ });
+    proc.on('error', e => {
+      if (proc !== this.proc) return;
+      // claude missing (e.g. mid-update): wait, look it up again and retry, resending what was typed
+      if (e.code === 'ENOENT' && this.launchTries < 6) {
+        this.launchTries++;
+        this.emit({ t: 'activity', what: 'requesting' });
+        setTimeout(() => {
+          if (this.stopped) return this.finish(null);
+          this.launch();
+          for (const line of this.outbox) this.proc.stdin.write(line);
+        }, 2000);
+        return;
+      }
+      this.emit({ t: 'error', message: `Could not start claude: ${e.message}` });
+      this.finish(null);
     });
+    proc.on('exit', code => {
+      if (proc !== this.proc) return;
+      if (code && code !== 0 && code !== 143) this.emit({ t: 'error', message: `claude exited (code ${code}). ${this.stderr.trim().split('\n').slice(-3).join(' ')}` });
+      this.finish(code);
+    });
+  }
+
+  finish(code) {
+    if (this.status === 'exited') return;
+    this.status = 'exited';
+    for (const id of this.pending.keys()) this.emit({ t: 'perm_done', requestId: id });
+    this.pending.clear();
+    this.emit({ t: 'status', state: 'exited' });
+    if (hosts.get(this.id) === this) hosts.delete(this.id);
+    broadcastSessions(true);
+    this.resolveExit(code);
   }
 
   emit(evt) { publish(this.id, evt); }
 
   write(obj) {
-    if (this.proc.stdin.writable) this.proc.stdin.write(JSON.stringify(obj) + '\n');
+    const line = JSON.stringify(obj) + '\n';
+    if (!this.answered) this.outbox.push(line);
+    if (this.proc.stdin.writable) this.proc.stdin.write(line);
   }
 
   pushItems(items) {
@@ -739,6 +830,7 @@ class Host {
   }
 
   stop() {
+    this.stopped = true;
     try { this.proc.stdin.end(); } catch { /* closed */ }
     setTimeout(() => { if (this.status !== 'exited') this.proc.kill('SIGTERM'); }, 3000);
   }
@@ -834,10 +926,23 @@ function allowedHost(req) {
   return h === `127.0.0.1:${PORT}` || h === `localhost:${PORT}`;
 }
 
-async function startHost(id, { text, mode, permissionMode, model, cwd }) {
+async function startHost(id, { text, mode, permissionMode, model, effort, cwd, folder }) {
   const m = sessions.get(id);
   const term = terminalLive.get(id);
-  const workdir = cwd || (m && m.cwd) || (term && term.cwd) || os.homedir();
+  let workdir = cwd || folderFor[id] || (m && m.cwd) || (term && term.cwd) || os.homedir();
+  if (folder) {
+    // the user answered "where should this chat run?": the nearest existing folder, or a path
+    if (folder === 'nearest') workdir = existingDir(workdir);
+    else {
+      const chosen = path.resolve(String(folder).trim().replace(/^~(?=$|\/)/, os.homedir()));
+      if (!isDir(chosen)) throw Object.assign(new Error(`Folder not found: ${chosen}`), { code: 400, badFolder: true });
+      workdir = chosen;
+    }
+    folderFor[id] = workdir;
+    saveFolders();
+  } else if (!term && !isDir(workdir)) {
+    throw Object.assign(new Error('This chat\'s folder no longer exists'), { code: 409, missingFolder: workdir, nearest: existingDir(workdir) });
+  }
   if (term) {
     if (mode === 'takeover') {
       try { process.kill(term.pid, 'SIGTERM'); } catch { /* gone */ }
@@ -847,7 +952,7 @@ async function startHost(id, { text, mode, permissionMode, model, cwd }) {
       throw Object.assign(new Error('Session is running in a terminal'), { code: 409, needsChoice: true });
     }
   }
-  const host = new Host({ id, cwd: workdir, resume: id, fork: mode === 'fork', permissionMode, model });
+  const host = new Host({ id, cwd: workdir, resume: id, fork: mode === 'fork', permissionMode, model, effort });
   if (!host.forking) hosts.set(id, host);
   else hosts.set(`fork:${crypto.randomUUID()}`, host);
   host.send(text);
@@ -894,6 +999,17 @@ async function api(req, res, url) {
     for (const m of sessions.values()) if (m.cwd) counts.set(m.cwd, Math.max(counts.get(m.cwd) || 0, m.mtimeMs));
     const dirs = [...counts.entries()].filter(([d]) => fs.existsSync(d)).sort((a, b) => b[1] - a[1]).map(([d]) => d);
     return json(res, 200, { home: os.homedir(), dirs });
+  }
+
+  if (parts[1] === 'quick' && parts[2] && /^[\w-]+$/.test(parts[2])) {
+    const key = parts[2];
+    if (method === 'GET') return json(res, 200, { items: quick[key] || [] });
+    if (method === 'PUT') {
+      const items = ((await body(req)).items || []).map(t => String(t).slice(0, 4000)).filter(t => t.trim()).slice(0, 50);
+      if (items.length) quick[key] = items; else delete quick[key];
+      saveQuick();
+      return json(res, 200, { items });
+    }
   }
 
   if (parts[1] === 'connections') {
@@ -955,7 +1071,7 @@ async function api(req, res, url) {
     if (!fs.existsSync(cwd) || !fs.statSync(cwd).isDirectory()) return json(res, 400, { error: `Folder not found: ${cwd}` });
     if (!b.text || !b.text.trim()) return json(res, 400, { error: 'Empty message' });
     const id = crypto.randomUUID();
-    const host = new Host({ id, cwd, permissionMode: b.permissionMode, model: b.model, temporary: !!b.temporary });
+    const host = new Host({ id, cwd, permissionMode: b.permissionMode, model: b.model, effort: b.effort, temporary: !!b.temporary });
     hosts.set(id, host);
     host.send(b.text);
     broadcastSessions(true);
@@ -984,7 +1100,10 @@ async function api(req, res, url) {
       if (!hosts.has(id) && !sessions.has(id) && !terminalLive.has(id)) return json(res, 410, { error: 'This temporary chat has ended. Start a new one.' });
       let h = hosts.get(id);
       // Connections changed since this process started: restart it (same session) so it sees them.
-      if (h && h.status === 'idle' && !h.pending.size && h.configVersion !== configVersion) {
+      // ...or the effort changed: it's fixed when claude starts, so restart with the new one
+      const effortChanged = b.effort !== undefined && effortOf(b.effort) !== h?.effort;
+      // (temporary chats have nothing saved to resume from, so they keep their process)
+      if (h && !h.temp && h.status === 'idle' && !h.pending.size && (h.configVersion !== configVersion || effortChanged)) {
         h.stop();
         await Promise.race([h.exited, new Promise(r => setTimeout(r, 5000))]);
         if (hosts.get(id) === h) hosts.delete(id);
@@ -1001,7 +1120,7 @@ async function api(req, res, url) {
         broadcastSessions(true);
         return json(res, 200, { id: newId });
       } catch (e) {
-        return json(res, e.code || 500, { error: e.message, needsChoice: !!e.needsChoice });
+        return json(res, e.code || 500, { error: e.message, needsChoice: !!e.needsChoice, missingFolder: e.missingFolder, nearest: e.nearest, badFolder: !!e.badFolder });
       }
     }
 
@@ -1075,6 +1194,8 @@ async function api(req, res, url) {
       sessions.delete(id);
       transcripts.delete(id);
       if (titles[id]) { delete titles[id]; saveTitles(); }
+      if (folderFor[id]) { delete folderFor[id]; saveFolders(); }
+      if (quick[id]) { delete quick[id]; saveQuick(); }
       if (pins.includes(id)) { pins = pins.filter(x => x !== id); savePins(); }
       broadcastSessions(true);
       return json(res, 200, { ok: true, trashed });

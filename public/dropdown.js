@@ -204,6 +204,7 @@ const Dropdown = (() => {
 Dropdown.enhanceSelect(document.getElementById('group-by'), { align: 'end' });
 Dropdown.enhanceSelect(document.getElementById('sort-by'), { align: 'end' });
 Dropdown.enhanceSelect(document.getElementById('perm-mode'));
+Dropdown.enhanceSelect(document.getElementById('effort'), { align: 'end' });
 Dropdown.enhanceSelect(document.getElementById('model'), { align: 'end' });
 
 const FOLDER_ICON = '<svg viewBox="0 0 20 20" width="15" height="15"><path d="M2.5 6a1.5 1.5 0 0 1 1.5-1.5h3.6l1.6 1.8H16A1.5 1.5 0 0 1 17.5 7.8v6.7A1.5 1.5 0 0 1 16 16H4a1.5 1.5 0 0 1-1.5-1.5z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></svg>';

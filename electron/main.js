@@ -97,7 +97,9 @@ function createWindow() {
 function launchCommand() {
   // Packaged: the app binary. From source: electron + this folder.
   if (process.env.APPIMAGE) return `"${process.env.APPIMAGE}"`;
-  return app.isPackaged ? `"${process.execPath}"` : `"${process.execPath}" "${path.join(__dirname, '..')}"`;
+  // keep flags the installer decided on (e.g. --no-sandbox on systems that restrict the sandbox)
+  const flags = process.argv.includes('--no-sandbox') ? ' --no-sandbox' : '';
+  return (app.isPackaged ? `"${process.execPath}"` : `"${process.execPath}" "${path.join(__dirname, '..')}"`) + flags;
 }
 
 const autostartEnabled = () => fs.existsSync(AUTOSTART_FILE);

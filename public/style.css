@@ -499,7 +499,11 @@ dialog.confirm p { word-break: break-word; }
 .drop-card span { font-size: 13px; color: var(--muted); }
 
 /* ---------- cost per prompt ---------- */
-.turn-cost { margin: 5px 0 0 12px; font-size: 11.5px; color: var(--faint); font-variant-numeric: tabular-nums; cursor: help; white-space: nowrap; }
+.user-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 0 6px; margin: 5px 0 0 12px; font-size: 11.5px; color: var(--faint); font-variant-numeric: tabular-nums; }
+.user-meta:empty { display: none; }
+.user-meta .when { cursor: default; white-space: nowrap; }
+.user-meta .when + .turn-cost:not([hidden])::before { content: "·"; margin-right: 6px; color: var(--faint); }
+.turn-cost { cursor: help; white-space: nowrap; }
 .turn-cost:hover { color: var(--muted); }
 .cost-total { font-size: 12px; color: var(--muted); padding: 3px 9px; border-radius: 99px; border: 0.5px solid var(--border); font-variant-numeric: tabular-nums; cursor: help; white-space: nowrap; }
 
@@ -537,3 +541,45 @@ html.pane-mode .foot-note { display: none; }
 html.pane-mode .folder-pick input { width: 140px; }
 html.pane-mode #main.new #scroller { margin-top: 12vh; }
 html.pane-mode .greet h2 { font-size: 28px; }
+
+.effort-pick { padding-left: 8px !important; }
+
+/* ---------- missing folder dialog ---------- */
+dialog.folder-gone { max-width: 500px; }
+.folder-gone p code { font: 12.5px var(--mono); background: var(--code-bg); border: 0.5px solid var(--border); padding: 1px 6px; border-radius: 5px; word-break: break-all; color: var(--text-2); }
+.folder-gone .opt span, .folder-gone .fg-nearest { word-break: break-all; }
+.folder-gone .fg-nearest { font-family: var(--mono); font-size: 12px; }
+.fg-other { cursor: default; }
+.fg-other:hover { background: transparent; border-color: var(--border-strong); }
+.fg-row { display: flex; gap: 8px; margin-top: 8px; }
+.fg-row .fi { font-family: var(--mono); font-size: 12.5px; }
+.fg-err { color: var(--err); font-size: 12px; margin-top: 4px; }
+.danger-opt b { color: var(--err); }
+.danger-opt:hover { border-color: var(--err) !important; }
+
+/* ---------- your messages on the right ---------- */
+.msg.user { align-items: flex-end; }
+.user-bubble { flex-direction: row-reverse; padding: 10px 10px 10px 16px; }
+.user-col { align-items: flex-end; }
+.user-files { justify-content: flex-end; }
+.user-meta { margin: 5px 12px 0 0; justify-content: flex-end; }
+.msg.user > .more-btn, .user-col .more-btn { align-self: flex-end; }
+
+/* ---------- quick-message bubbles ---------- */
+#quick-row { max-width: 768px; margin: 0 auto 8px; display: flex; gap: 6px; overflow-x: auto; padding: 2px 2px 4px; scrollbar-width: thin; }
+#quick-row:empty { display: none; }
+.quick { position: relative; display: inline-flex; align-items: center; flex: none; max-width: 260px; border: 0.5px solid var(--border-strong); border-radius: 99px; background: var(--surface); transition: border-color .12s, background .12s; }
+.quick:hover { border-color: var(--accent); }
+.quick-send { border: 0; background: transparent; padding: 6px 12px; font-size: 13px; color: var(--text-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; border-radius: 99px; }
+.quick-send:hover { color: var(--text); }
+.quick-edit { display: none; border: 0; background: transparent; color: var(--muted); padding: 0 9px 0 0; height: 100%; align-items: center; }
+.quick:hover .quick-edit, .quick-edit:focus-visible { display: inline-flex; }
+.quick:hover .quick-send { padding-right: 6px; }
+.quick-edit:hover { color: var(--text); }
+.quick-add { flex: none; border: 0.5px dashed var(--border-strong); border-radius: 99px; background: transparent; color: var(--muted); padding: 6px 12px; font-size: 13px; white-space: nowrap; }
+.quick-add:hover { color: var(--accent); border-color: var(--accent); }
+dialog.quick-dialog { max-width: 480px; }
+.quick-dialog .qd-text { width: 100%; resize: vertical; min-height: 90px; font: 14px/1.5 var(--sans); }
+.qd-actions { display: flex; align-items: center; gap: 8px; margin-top: 14px; }
+.qd-spacer { flex: 1; }
+html.pane-mode #quick-row { margin: 0 0 8px; }

@@ -77,6 +77,11 @@ async function api(path, opts = {}) {
     }
   }
   const data = await r.json().catch(() => ({}));
+  // A plain "Not found" means the server doesn't know this request: the page was updated but the
+  // app's built-in server is still the old version.
+  if (r.status === 404 && data.error === 'Not found') {
+    throw Object.assign(new Error('Claude Hub needs a restart to finish updating: quit it (Ctrl+Q) and open it again.'), { status: 404, data });
+  }
   if (!r.ok) throw Object.assign(new Error(data.error || r.statusText), { status: r.status, data });
   return data;
 }
@@ -573,6 +578,34 @@ function renderCostTotal() {
   el.title = costTooltip(t, partial ? 'Loaded messages (scroll up and load earlier to include the rest)' : 'This chat so far');
 }
 
+// "2:34 PM" today, "Nov 9, 4:12 PM" this year, "Nov 9 2025, 4:12 PM" before; full date on hover
+function fmtWhen(ts) {
+  const d = new Date(ts);
+  if (isNaN(d)) return null;
+  const now = new Date();
+  const time = d.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
+  if (d.toDateString() === now.toDateString()) return time;
+  const yesterday = new Date(now); yesterday.setDate(now.getDate() - 1);
+  if (d.toDateString() === yesterday.toDateString()) return `Yesterday, ${time}`;
+  const date = d.toLocaleDateString(undefined, d.getFullYear() === now.getFullYear() ? { month: 'short', day: 'numeric' } : { month: 'short', day: 'numeric', year: 'numeric' });
+  return `${date}, ${time}`;
+}
+
+function userMeta(ts) {
+  const meta = document.createElement('div');
+  meta.className = 'user-meta';
+  const label = ts && fmtWhen(ts);
+  if (label) {
+    const t = document.createElement('time');
+    t.className = 'when';
+    t.dateTime = ts;
+    t.textContent = label;
+    t.title = new Date(ts).toLocaleString(undefined, { dateStyle: 'full', timeStyle: 'medium' });
+    meta.appendChild(t);
+  }
+  return meta;
+}
+
 function renderItem(it) {
   const thread = $('#thread');
   switch (it.kind) {
@@ -588,10 +621,13 @@ function renderItem(it) {
         b.onclick = () => { const c = txt.classList.toggle('clamped'); b.textContent = c ? 'Show more' : 'Show less'; };
         txt.after(b);
       }
-      const costEl = document.createElement('div');
+      // time sent, then this prompt's cost (filled in as usage arrives)
+      const meta = userMeta(it.ts);
+      const costEl = document.createElement('span');
       costEl.className = 'turn-cost';
       costEl.hidden = true;
-      el.appendChild(costEl);
+      meta.appendChild(costEl);
+      el.appendChild(meta);
       R.cost = { el: costEl, msgs: new Map() };
       R.costs.push(R.cost);
       insertBeforeTail(el);
@@ -853,6 +889,9 @@ function onHost(evt) {
     case 'error':
       toast(evt.message, true);
       break;
+    case 'notice':
+      toast(evt.message);
+      break;
     case 'moved':
       location.hash = `#/s/${evt.to}`;
       break;
@@ -957,6 +996,7 @@ async function openSession(id) {
   const changed = state.current !== id;
   state.current = id;
   if (changed) {
+    loadQuick();
     state.tempEnded = false;
     state.focusGroupFor = id;
     state.items = []; state.start = 0; state.draft = ''; state.activity = '';
@@ -967,6 +1007,7 @@ async function openSession(id) {
     const ps = (s && (s.hosted?.permissionMode || s.permissionMode)) || pref.get('perm', 'manual');
     setSelect('#perm-mode', ps);
     setSelect('#model', (s && s.hosted && s.hosted.model) || '');
+    setSelect('#effort', (s && s.hosted && s.hosted.effort) || pref.get('effort', ''));
     connect(id);
   }
   renderChrome();
@@ -976,13 +1017,18 @@ async function openSession(id) {
   $('#input').focus();
 }
 
+// Short model names saved before the picker listed every model
+const MODEL_ALIASES = { opus: 'claude-opus-5-5', sonnet: 'claude-sonnet-5-5', haiku: 'claude-haiku-4-5', fable: 'claude-fable-5-1' };
+
 function setSelect(sel, v) {
+  if (sel === '#model' && MODEL_ALIASES[v]) v = MODEL_ALIASES[v];
   const el = $(sel);
   if ([...el.options].some(o => o.value === v)) el.value = v;
 }
 
 function showNew() {
   state.current = null;
+  loadQuick();
   state.items = []; state.draft = ''; state.hostStatus = null; state.perms.clear();
   renderPerms();
   resetRender();
@@ -991,6 +1037,7 @@ function showNew() {
   state.tempEnded = false;
   setSelect('#perm-mode', pref.get('perm', 'manual'));
   setSelect('#model', pref.get('model', ''));
+  setSelect('#effort', pref.get('effort', ''));
   renderChrome();
   renderSidebar();
   closeSidebarOnMobile();
@@ -1050,9 +1097,40 @@ function userBubble(text) {
   return el;
 }
 
+// Ask what to do when a chat's folder no longer exists. Resolves 'nearest', a folder path,
+// 'delete', or null (cancelled). `error` re-opens it with a message after a bad path.
+function chooseFolder(missing, nearest, error) {
+  const dlg = $('#folder-gone');
+  $('.fg-path', dlg).textContent = home(missing);
+  $('.fg-nearest', dlg).textContent = home(nearest);
+  $('#fg-dirs').innerHTML = state.dirs.map(d => `<option value="${esc(home(d))}">`).join('');
+  const inp = $('.fg-input', dlg);
+  const err = $('.fg-err', dlg);
+  err.hidden = !error;
+  err.textContent = error || '';
+  return new Promise(resolve => {
+    let result = null;
+    const done = v => { result = v; dlg.close(); };
+    dlg.querySelectorAll('[data-act]').forEach(b => {
+      b.onclick = () => {
+        const act = b.dataset.act;
+        if (act === 'path') {
+          if (!inp.value.trim()) { err.hidden = false; err.textContent = 'Type or pick a folder'; inp.focus(); return; }
+          done(inp.value.trim());
+        } else done(act || null);
+      };
+    });
+    inp.onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); dlg.querySelector('[data-act="path"]').click(); } };
+    dlg.onclose = () => resolve(result);
+    dlg.showModal();
+    if (error) inp.select();
+  });
+}
+
 function optimisticUser(text) {
   const el = userBubble(text);
   el.classList.add('optimistic');
+  el.appendChild(userMeta(new Date().toISOString()));
   $('#thread .empty-thread')?.remove();
   closeTurn();
   insertBeforeTail(el);
@@ -1061,12 +1139,15 @@ function optimisticUser(text) {
 
 $('#composer').addEventListener('submit', async e => {
   e.preventDefault();
-  if (state.attachments.some(a => a.uploading)) { toast('Wait for the files to finish uploading'); return; }
-  const files = state.attachments.filter(a => a.path);
-  let text = input.value.trim();
+  const quickText = state.quickText; // set when a quick-message bubble was clicked
+  state.quickText = null;
+  if (quickText == null && state.attachments.some(a => a.uploading)) { toast('Wait for the files to finish uploading'); return; }
+  const files = quickText != null ? [] : state.attachments.filter(a => a.path);
+  let text = quickText != null ? quickText : input.value.trim();
   if (files.length) text = (text || 'Please look at the attached file' + (files.length > 1 ? 's.' : '.')) + '\n\n' + files.map(a => `[Attached file: ${a.path}]`).join('\n');
   const permissionMode = $('#perm-mode').value;
   const model = $('#model').value;
+  const effort = $('#effort').value;
   if (!text) {
     if (state.current && (state.hostStatus === 'busy' || state.hostStatus === 'starting')) {
       try { await api(`/sessions/${state.current}/interrupt`, { body: {} }); state.activity = 'Stopping…'; renderWorking(); } catch (err) { toast(err.message, true); }
@@ -1076,9 +1157,11 @@ $('#composer').addEventListener('submit', async e => {
   if (!state.current) {
     const cwd = $('#cwd-input').value.trim() || $('#cwd-input').placeholder;
     try {
-      const r = await api('/new', { body: { cwd, text, permissionMode, model, temporary: state.temporary } });
+      const r = await api('/new', { body: { cwd, text, permissionMode, model, effort, temporary: state.temporary } });
       pref.set('cwd', cwd);
-      input.value = ''; clearAttachments(); autosize(); updateSend();
+      if (quickText == null) { input.value = ''; clearAttachments(); autosize(); updateSend(); }
+      // the New chat screen's bubbles carry over to the chat it starts
+      if (quickBubbles.length) api(`/quick/${r.id}`, { method: 'PUT', body: { items: quickBubbles } }).catch(() => {});
       location.hash = `#/s/${r.id}`;
       // placeholder until the real message arrives, unless the chat already loaded it (temporary chats)
       setTimeout(() => { if (!state.items.some(it => it.kind === 'user')) optimisticUser(text); }, 50);
@@ -1086,26 +1169,39 @@ $('#composer').addEventListener('submit', async e => {
     return;
   }
   const id = state.current;
-  const send = async mode => api(`/sessions/${id}/send`, { body: { text, mode, permissionMode, model } });
+  const send = async (mode, folder) => api(`/sessions/${id}/send`, { body: { text, mode, permissionMode, model, effort, folder } });
   const keptFiles = state.attachments.slice();
-  input.value = ''; clearAttachments(); autosize();
+  if (quickText == null) { input.value = ''; clearAttachments(); autosize(); }
   optimisticUser(text);
   state.hostStatus = state.hostStatus === 'idle' ? 'busy' : state.hostStatus || 'starting';
   renderChrome();
+  const restore = () => {
+    document.querySelectorAll('.msg.user.optimistic').forEach(x => x.remove());
+    if (quickText == null) { input.value = text.replace(ATTACH_RE, '').trim(); state.attachments = keptFiles; renderAttachments(); autosize(); }
+    state.hostStatus = null; renderChrome();
+  };
   try {
-    let r;
-    try { r = await send(); }
-    catch (err) {
-      if (!(err.data && err.data.needsChoice)) throw err;
-      const mode = await chooseMode();
-      if (!mode) {
-        document.querySelectorAll('.msg.user.optimistic').forEach(x => x.remove());
-        input.value = text.replace(ATTACH_RE, '').trim(); state.attachments = keptFiles; renderAttachments(); autosize();
-        state.hostStatus = null; renderChrome();
-        return;
+    let r, mode, folder, missing;
+    for (;;) {
+      try { r = await send(mode, folder); break; }
+      catch (err) {
+        const d = err.data || {};
+        if (d.needsChoice && !mode) {
+          mode = await chooseMode();
+          if (!mode) return restore();
+          if (mode === 'takeover') toast('Closing the terminal session…');
+          continue;
+        }
+        if (d.missingFolder || d.badFolder) {
+          if (d.missingFolder) missing = d;
+          const pick = await chooseFolder(missing.missingFolder, missing.nearest, d.badFolder ? err.message : null);
+          if (!pick) return restore();
+          if (pick === 'delete') { restore(); await deleteChat(id); return; }
+          folder = pick;
+          continue;
+        }
+        throw err;
       }
-      if (mode === 'takeover') toast('Closing the terminal session…');
-      r = await send(mode);
     }
     if (r.id && r.id !== id) location.hash = `#/s/${r.id}`;
   } catch (err) {
@@ -1122,6 +1218,12 @@ $('#perm-mode').addEventListener('change', async e => {
   if (state.current && state.hostStatus && state.hostStatus !== 'exited') {
     try { await api(`/sessions/${state.current}/settings`, { body: { permissionMode: e.target.value } }); toast('Permission mode updated'); } catch (err) { toast(err.message, true); }
   }
+});
+$('#effort').addEventListener('change', e => {
+  pref.set('effort', e.target.value);
+  // effort is fixed when claude starts: a running chat restarts with it before the next message
+  const s = currentSession();
+  if (state.current && s && s.hosted && !s.hosted.temporary && state.hostStatus && state.hostStatus !== 'exited') toast('Effort applies from your next message');
 });
 $('#model').addEventListener('change', async e => {
   pref.set('model', e.target.value);
@@ -1584,6 +1686,80 @@ if (PANE) {
     const add = e.target.closest('.g-new');
     if (add && split.active) { e.preventDefault(); e.stopImmediatePropagation(); paneGo(split.focus, '#/new', add.dataset.cwd); }
   }, true);
+}
+
+// ------------------------------------------------------------------ quick-message bubbles
+
+// Each chat has its own bubbles; the New chat screen has a set ('_new') that new chats start with.
+let quickBubbles = [];
+let quickKey = null;
+const EDIT_ICON = '<svg viewBox="0 0 16 16" width="12" height="12"><path d="M10.5 2.5l3 3L6 13H3v-3z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></svg>';
+
+async function loadQuick() {
+  const key = state.current || '_new';
+  quickKey = key;
+  quickBubbles = [];
+  renderQuick();
+  try {
+    const d = await api(`/quick/${key}`);
+    if (quickKey === key) { quickBubbles = d.items; renderQuick(); }
+  } catch { /* none */ }
+}
+
+function saveQuickBubbles() {
+  const key = quickKey;
+  api(`/quick/${key}`, { method: 'PUT', body: { items: quickBubbles } }).catch(e => toast(e.message, true));
+  renderQuick();
+}
+
+function renderQuick() {
+  const row = $('#quick-row');
+  row.innerHTML = '';
+  quickBubbles.forEach((text, i) => {
+    const b = document.createElement('div');
+    b.className = 'quick';
+    b.innerHTML = `<button type="button" class="quick-send"></button><button type="button" class="quick-edit" title="Edit or delete" aria-label="Edit this quick message">${EDIT_ICON}</button>`;
+    const send = $('.quick-send', b);
+    send.textContent = text.replace(/\s+/g, ' ');
+    send.title = `Send: ${text}`;
+    send.onclick = () => sendQuick(text);
+    $('.quick-edit', b).onclick = () => editQuick(i);
+    b.addEventListener('contextmenu', e => { e.preventDefault(); editQuick(i); });
+    row.appendChild(b);
+  });
+  const add = document.createElement('button');
+  add.type = 'button';
+  add.className = 'quick-add';
+  add.title = 'Add a quick message for this chat';
+  add.innerHTML = quickBubbles.length ? '+' : '+ Quick message';
+  add.onclick = () => editQuick(-1);
+  row.appendChild(add);
+}
+
+function sendQuick(text) {
+  if (state.tempEnded) { toast('This temporary chat has ended', true); return; }
+  state.quickText = text;
+  $('#composer').requestSubmit();
+}
+
+function editQuick(i) {
+  const dlg = $('#quick-dialog');
+  const ta = $('.qd-text', dlg);
+  ta.value = i >= 0 ? quickBubbles[i] : '';
+  $('.qd-title', dlg).textContent = i >= 0 ? 'Edit quick message' : 'New quick message';
+  $('.qd-delete', dlg).hidden = i < 0;
+  $('.qd-save', dlg).onclick = () => {
+    const v = ta.value.trim();
+    if (!v) { ta.focus(); return; }
+    if (i >= 0) quickBubbles[i] = v; else quickBubbles.push(v);
+    saveQuickBubbles();
+    dlg.close();
+  };
+  $('.qd-delete', dlg).onclick = () => { quickBubbles.splice(i, 1); saveQuickBubbles(); dlg.close(); };
+  $('.qd-cancel', dlg).onclick = () => dlg.close();
+  ta.onkeydown = e => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); $('.qd-save', dlg).click(); } };
+  dlg.showModal();
+  ta.focus();
 }
 
 // ------------------------------------------------------------------ boot
