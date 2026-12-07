@@ -641,10 +641,13 @@ function renderItem(it) {
       renderCostTotal();
       break;
     }
-    case 'text':
+    case 'text': {
       R.group = null;
-      ensureTurn().appendChild(md(it.text));
+      const block = md(it.text);
+      ensureTurn().appendChild(block);
+      linkifyPaths(block);
       break;
+    }
     case 'thinking': {
       const g = ensureGroup();
       const body = document.createElement('div');
@@ -1813,7 +1816,10 @@ async function openViewer(p, name, localUrl) {
   $('.vw-copy', v).onclick = () => copy(p, 'Path copied');
   const body = $('.vw-body', v);
   body.innerHTML = '';
-  const url = localUrl || (p ? fileUrl(p) : '');
+  const url = localUrl || (p ? localFileUrl(p) : '');
+  $('.vw-open', v).hidden = $('.vw-reveal', v).hidden = !p;
+  $('.vw-open', v).onclick = () => openPath(p, false);
+  $('.vw-reveal', v).onclick = () => openPath(p, true);
   if (VIEW_IMG.test(name)) {
     body.innerHTML = `<img class="vw-img" alt="">`;
     $('.vw-img', body).src = url;
@@ -1824,7 +1830,7 @@ async function openViewer(p, name, localUrl) {
     body.innerHTML = '<pre class="vw-text">Loading…</pre>';
     try {
       const r = await fetch(url);
-      if (!r.ok) throw new Error(r.status === 403 ? 'This file is outside the uploads folder' : `HTTP ${r.status}`);
+      if (!r.ok) throw new Error(r.status === 404 ? 'the file no longer exists' : `HTTP ${r.status}`);
       const text = await r.text();
       $('.vw-text', body).textContent = text.length > 2e6 ? text.slice(0, 2e6) + '\n\n… (file truncated in preview)' : text;
     } catch (e) { $('.vw-text', body).textContent = `Couldn't open the file: ${e.message}`; }
@@ -1970,6 +1976,114 @@ quoteBtn.addEventListener('click', () => {
   quoteIntoComposer(s.text);
   window.getSelection().removeAllRanges();
   quoteBtn.hidden = true;
+});
+
+// ------------------------------------------------------------------ clickable file paths in replies
+
+// Paths Claude mentions (`~/x.csv`, /tmp/out.png, `scripts/run.py`) become links once the server
+// confirms they exist; relative paths are looked up in the chat's folder. Files open in the
+// viewer, folders in the file manager; Ctrl/Cmd+click opens a file with its default app.
+const localFileUrl = p => `/api/local-file?token=${TOKEN}&path=${encodeURIComponent(p)}${state.current ? `&chat=${state.current}` : ''}`;
+const CODE_PATH = /^(?:~\/|\.{1,2}\/|\/)?[\w@.+\-~%]+(?:\/[\w@.+\-~% ]*)*\/?$/;
+const TEXT_PATH = /(^|[\s(\[“"'])((?:~\/|\/)[\w@.+\-~%/]*[\w@+\-~%/])/g;
+const pathCache = new Map();   // chat|raw -> {path, kind} | null
+const pathWaiting = new Map(); // raw -> [callback]
+let pathTimer = null;
+
+function looksLikePath(t) {
+  if (t.length < 2 || t.length > 400 || t.includes('://') || /^\d+(\.\d+)*$/.test(t)) return false;
+  return CODE_PATH.test(t) && (t.includes('/') || /\.[A-Za-z0-9]{1,8}$/.test(t));
+}
+
+function checkPath(raw, cb) {
+  const key = `${state.current}|${raw}`;
+  if (pathCache.has(key)) { const r = pathCache.get(key); if (r) cb(r); return; }
+  if (!pathWaiting.has(raw)) pathWaiting.set(raw, []);
+  pathWaiting.get(raw).push(cb);
+  clearTimeout(pathTimer);
+  pathTimer = setTimeout(flushPathChecks, 120);
+}
+
+async function flushPathChecks() {
+  const chat = state.current;
+  const batch = new Map(pathWaiting);
+  pathWaiting.clear();
+  try {
+    const { results } = await api('/paths', { body: { chat, paths: [...batch.keys()] } });
+    for (const [raw, cbs] of batch) {
+      const r = results[raw] || null;
+      pathCache.set(`${chat}|${raw}`, r);
+      if (r && chat === state.current) cbs.forEach(cb => cb(r));
+    }
+  } catch { /* leave as plain text */ }
+}
+
+function linkifyPaths(root) {
+  // inline code that looks like a path
+  root.querySelectorAll('code').forEach(code => {
+    if (code.closest('pre')) return;
+    const raw = code.textContent.trim();
+    if (!looksLikePath(raw)) return;
+    checkPath(raw, r => {
+      code.classList.add('path-link');
+      code.dataset.path = r.path;
+      code.dataset.kind = r.kind;
+      code.title = r.kind === 'dir' ? `Open folder ${home(r.path)}` : `Open ${home(r.path)} (Ctrl+click: open with app)`;
+    });
+  });
+  // absolute or ~ paths in plain text
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+    acceptNode: n => (n.parentElement.closest('code, pre, a') ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT),
+  });
+  const nodes = [];
+  while (walker.nextNode()) if (/(^|[\s(\[“"'])(~\/|\/)\w/.test(walker.currentNode.nodeValue)) nodes.push(walker.currentNode);
+  for (const node of nodes) {
+    const found = [...node.nodeValue.matchAll(TEXT_PATH)].map(m => m[2]);
+    const ok = new Map();
+    let left = found.length;
+    const done = () => {
+      if (--left > 0 || !ok.size || !node.parentNode) return;
+      const frag = document.createDocumentFragment();
+      let last = 0;
+      for (const m of node.nodeValue.matchAll(TEXT_PATH)) {
+        const raw = m[2], at = m.index + m[1].length, r = ok.get(raw);
+        if (!r) continue;
+        frag.append(node.nodeValue.slice(last, at));
+        const a = document.createElement('a');
+        a.href = '#';
+        a.className = 'path-link';
+        a.dataset.path = r.path;
+        a.dataset.kind = r.kind;
+        a.textContent = raw;
+        a.title = r.kind === 'dir' ? `Open folder ${home(r.path)}` : `Open ${home(r.path)} (Ctrl+click: open with app)`;
+        frag.append(a);
+        last = at + raw.length;
+      }
+      frag.append(node.nodeValue.slice(last));
+      node.replaceWith(frag);
+    };
+    for (const raw of found) {
+      let answered = false;
+      const fin = () => { if (!answered) { answered = true; done(); } };
+      checkPath(raw, r => { ok.set(raw, r); fin(); });
+      setTimeout(fin, 3000); // paths that don't exist never call back
+    }
+  }
+}
+
+async function openPath(p, reveal) {
+  try { const r = await api('/open-path', { body: { path: p, chat: state.current, reveal } }); toast(reveal ? `Showing ${home(r.path)}` : `Opened ${home(r.path)}`); }
+  catch (e) { toast(e.message, true); }
+}
+
+$('#thread').addEventListener('click', e => {
+  const link = e.target.closest('.path-link');
+  if (!link) return;
+  e.preventDefault();
+  const p = link.dataset.path;
+  if (link.dataset.kind === 'dir') openPath(p, false);
+  else if (e.ctrlKey || e.metaKey) openPath(p, false);
+  else openViewer(p);
 });
 
 // ------------------------------------------------------------------ boot

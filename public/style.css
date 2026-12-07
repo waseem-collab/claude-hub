@@ -629,3 +629,8 @@ body.sb-resizing iframe { pointer-events: none; } /* keep the drag going over sp
 .qc-text { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .qc-x { position: absolute; top: 50%; right: 7px; transform: translateY(-50%); width: 20px; height: 20px; border-radius: 50%; border: 0; background: var(--hover); color: var(--muted); font-size: 10px; display: grid; place-items: center; }
 .qc-x:hover { background: var(--active); color: var(--text); }
+
+/* ---------- clickable paths in replies ---------- */
+.md .path-link { cursor: pointer; text-decoration: underline; text-decoration-style: dotted; text-underline-offset: 3px; }
+.md code.path-link:hover { text-decoration-style: solid; border-color: var(--accent); }
+.md a.path-link { color: var(--accent); font-family: var(--mono); font-size: .9em; }

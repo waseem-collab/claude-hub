@@ -717,6 +717,38 @@ function closeNotice(requestId, nidGiven) {
     '--method', 'org.freedesktop.Notifications.CloseNotification', String(nid)], { env: dbusEnv(), timeout: 5000 }, () => {});
 }
 
+// ---------------------------------------------------------------- local files
+
+// The folder a chat runs in (for resolving relative paths Claude mentions).
+function chatFolder(id) {
+  if (!id) return null;
+  const m = sessions.get(id), h = hosts.get(id), term = terminalLive.get(id);
+  return folderFor[id] || (h && h.cwd) || (m && m.cwd) || (term && term.cwd) || null;
+}
+
+// "~/x", "/abs/x" or "rel/x" (relative to the chat's folder, else home) -> absolute path.
+function resolveUserPath(raw, chatId) {
+  let p = String(raw || '').trim().replace(/^['"`]+|['"`]+$/g, '');
+  if (!p || p.length > 1000 || p.includes('\0')) return null;
+  p = p.replace(/^~(?=$|\/)/, os.homedir());
+  if (!path.isAbsolute(p)) p = path.resolve(chatFolder(chatId) || os.homedir(), p);
+  return path.normalize(p);
+}
+
+// Send a file for the in-app viewer: images and PDFs as themselves, text-like files as plain text.
+function serveViewable(res, real) {
+  const ext = path.extname(real).toLowerCase();
+  const IMG = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp', '.svg': 'image/svg+xml', '.bmp': 'image/bmp', '.avif': 'image/avif' };
+  // text-like files are sent as plain text (never rendered as HTML)
+  const TEXT = /^\.(txt|md|markdown|csv|tsv|json|jsonl|log|ya?ml|toml|ini|xml|html?|css|js|mjs|cjs|ts|tsx|jsx|py|rb|go|rs|java|kt|c|h|cc|cpp|hpp|cs|php|sh|bash|zsh|sql|env|conf|cfg|srt|vtt)$/;
+  const type = IMG[ext] || (ext === '.pdf' ? 'application/pdf' : TEXT.test(ext) ? 'text/plain; charset=utf-8' : 'application/octet-stream');
+  const headers = { 'content-type': type, 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' };
+  // PDFs open in the browser's PDF viewer, which a locked-down CSP would block
+  if (type !== 'application/pdf') headers['content-security-policy'] = "default-src 'none'; style-src 'unsafe-inline'";
+  res.writeHead(200, headers);
+  fs.createReadStream(real).on('error', () => res.end()).pipe(res);
+}
+
 // ---------------------------------------------------------------- hosted claude processes
 
 const hosts = new Map(); // sessionId -> Host
@@ -1168,17 +1200,48 @@ async function api(req, res, url) {
     try { real = fs.realpathSync(String(url.searchParams.get('path') || '')); } catch { return json(res, 404, { error: 'Not found' }); }
     const root = fs.existsSync(UPLOAD_DIR) ? fs.realpathSync(UPLOAD_DIR) : UPLOAD_DIR;
     if (!real.startsWith(root + path.sep)) return json(res, 403, { error: 'Forbidden' });
-    const ext = path.extname(real).toLowerCase();
-    const IMG = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp', '.svg': 'image/svg+xml', '.bmp': 'image/bmp', '.avif': 'image/avif' };
-    // text-like files are sent as plain text (never rendered as HTML) for the in-app viewer
-    const TEXT = /^\.(txt|md|markdown|csv|tsv|json|jsonl|log|ya?ml|toml|ini|xml|html?|css|js|mjs|cjs|ts|tsx|jsx|py|rb|go|rs|java|kt|c|h|cc|cpp|hpp|cs|php|sh|bash|zsh|sql|env|conf|cfg|srt|vtt)$/;
-    const type = IMG[ext] || (ext === '.pdf' ? 'application/pdf' : TEXT.test(ext) ? 'text/plain; charset=utf-8' : 'application/octet-stream');
-    const headers = { 'content-type': type, 'cache-control': 'private, max-age=86400', 'x-content-type-options': 'nosniff' };
-    // PDFs open in the browser's PDF viewer, which a locked-down CSP would block
-    if (type !== 'application/pdf') headers['content-security-policy'] = "default-src 'none'; style-src 'unsafe-inline'";
-    res.writeHead(200, headers);
-    fs.createReadStream(real).pipe(res);
+    serveViewable(res, real);
     return;
+  }
+
+  // Paths mentioned in a chat: which of them exist (resolved against the chat's folder).
+  if (method === 'POST' && parts[1] === 'paths') {
+    const b = await body(req);
+    const out = {};
+    for (const raw of (Array.isArray(b.paths) ? b.paths : []).slice(0, 300)) {
+      const abs = resolveUserPath(raw, b.chat);
+      if (!abs) continue;
+      try {
+        const st = fs.statSync(abs);
+        if (st.isFile() || st.isDirectory()) out[raw] = { path: abs, kind: st.isDirectory() ? 'dir' : 'file', size: st.size };
+      } catch { /* doesn't exist */ }
+    }
+    return json(res, 200, { results: out });
+  }
+
+  // Any local file, for the in-app viewer (the page is token-protected and localhost-only).
+  if (method === 'GET' && parts[1] === 'local-file') {
+    const abs = resolveUserPath(url.searchParams.get('path'), url.searchParams.get('chat'));
+    let real, st;
+    try { real = fs.realpathSync(abs); st = fs.statSync(real); } catch { return json(res, 404, { error: 'File not found' }); }
+    if (!st.isFile()) return json(res, 400, { error: 'Not a file' });
+    serveViewable(res, real);
+    return;
+  }
+
+  // Open a file with its default app, or show it in the file manager (reveal), or open a folder.
+  if (method === 'POST' && parts[1] === 'open-path') {
+    const b = await body(req);
+    const abs = resolveUserPath(b.path, b.chat);
+    let st;
+    try { st = fs.statSync(abs); } catch { return json(res, 404, { error: `${abs} doesn't exist` }); }
+    const target = b.reveal && !st.isDirectory() ? path.dirname(abs) : abs;
+    try {
+      const child = spawn('xdg-open', [target], { detached: true, stdio: 'ignore', env: dbusEnv() });
+      child.on('error', () => {});
+      child.unref();
+    } catch (e) { return json(res, 500, { error: `Couldn't open it: ${e.message}` }); }
+    return json(res, 200, { ok: true, path: target });
   }
 
   if (method === 'POST' && parts[1] === 'new') {
