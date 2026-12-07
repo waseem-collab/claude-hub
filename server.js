@@ -8,7 +8,7 @@ const fsp = fs.promises;
 const path = require('path');
 const os = require('os');
 const crypto = require('crypto');
-const { spawn, execFileSync } = require('child_process');
+const { spawn, execFile, execFileSync } = require('child_process');
 
 
 const PORT = Number(process.env.PORT) || 4777;
@@ -617,6 +617,106 @@ function backfillTitles() {
   for (const m of unnamed) queueTitle(m.id);
 }
 
+// ---------------------------------------------------------------- permission notifications
+
+// Claude's permission requests also appear as desktop notifications with Allow / Deny buttons
+// (freedesktop notifications over D-Bus via gdbus; Linux only). Skipped while that chat is on
+// screen in a focused Claude Hub window, since the in-app card is right there.
+const notices = new Map();      // notification id -> { hostId, requestId }
+const noticeByReq = new Map();  // permission request id -> notification id
+let noticeMonitor = null;
+let presence = { focused: false, chats: [], at: 0 };
+const appHooks = { openChat: null }; // set by the desktop app to bring a chat to the front
+const NOTICE_ICON = path.join(__dirname, 'electron', 'icons', '128.png');
+
+function dbusEnv() {
+  const env = { ...process.env };
+  const bus = `/run/user/${process.getuid ? process.getuid() : 0}/bus`;
+  if (!env.DBUS_SESSION_BUS_ADDRESS && fs.existsSync(bus)) env.DBUS_SESSION_BUS_ADDRESS = `unix:path=${bus}`;
+  return env;
+}
+const gv = s => "'" + String(s).replace(/\\/g, '\\\\').replace(/'/g, "\\'") + "'"; // GVariant string literal
+const markup = s => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
+function startNoticeMonitor() {
+  if (noticeMonitor || process.platform !== 'linux') return;
+  try {
+    noticeMonitor = spawn('gdbus', ['monitor', '--session', '--dest', 'org.freedesktop.Notifications'], { env: dbusEnv(), stdio: ['ignore', 'pipe', 'ignore'] });
+  } catch { noticeMonitor = null; return; }
+  let buf = '';
+  noticeMonitor.stdout.on('data', d => {
+    buf += d.toString();
+    let i;
+    while ((i = buf.indexOf('\n')) >= 0) {
+      const line = buf.slice(0, i); buf = buf.slice(i + 1);
+      const act = /ActionInvoked \(uint32 (\d+), '([^']*)'\)/.exec(line);
+      if (act) onNoticeAction(Number(act[1]), act[2]);
+      const closed = /NotificationClosed \(uint32 (\d+),/.exec(line);
+      if (closed) { const n = notices.get(Number(closed[1])); if (n) { notices.delete(Number(closed[1])); noticeByReq.delete(n.requestId); } }
+    }
+  });
+  noticeMonitor.on('error', () => { noticeMonitor = null; });
+  noticeMonitor.on('exit', () => { noticeMonitor = null; });
+}
+
+function chatTitle(id) {
+  const h = hosts.get(id);
+  return titles[id] || (h && h.temp && h.title) || (sessions.get(id) && sessions.get(id).title) || 'Claude Hub chat';
+}
+
+function notifyPermission(host, p) {
+  if (process.platform !== 'linux') return;
+  if (presence.focused && presence.chats.includes(host.id) && Date.now() - presence.at < 10 * 60 * 1000) return;
+  startNoticeMonitor();
+  const i = p.input || {};
+  let summary, detail, actions;
+  if (p.tool === 'AskUserQuestion') {
+    summary = 'Claude has a question';
+    detail = (i.questions && i.questions[0] && i.questions[0].question) || '';
+    actions = ['default', 'Open'];
+  } else if (p.tool === 'ExitPlanMode') {
+    summary = 'Claude has a plan ready';
+    detail = 'Approve it to let Claude start.';
+    actions = ['default', 'Open', 'deny', 'Keep planning', 'allow', 'Approve plan'];
+  } else {
+    summary = `Allow Claude to use ${p.display || p.tool}?`;
+    detail = i.command ? `$ ${i.command}` : i.file_path || i.url || i.pattern || p.description || '';
+    actions = ['default', 'Open', 'deny', 'Deny'];
+    if (p.suggestions && p.suggestions.length) actions.push('always', 'Always allow');
+    actions.push('allow', 'Allow');
+  }
+  const body = markup(`${chatTitle(host.id)}\n${String(detail).replace(/\s+/g, ' ').slice(0, 240)}`);
+  const args = ['call', '--session', '--dest', 'org.freedesktop.Notifications', '--object-path', '/org/freedesktop/Notifications',
+    '--method', 'org.freedesktop.Notifications.Notify', gv('Claude Hub'), '0', gv(fs.existsSync(NOTICE_ICON) ? NOTICE_ICON : 'dialog-question'),
+    gv(summary), gv(body), `[${actions.map(gv).join(', ')}]`, "{'urgency': <byte 2>, 'desktop-entry': <'claude-hub'>}", '0'];
+  execFile('gdbus', args, { env: dbusEnv(), timeout: 5000 }, (err, out) => {
+    const m = /uint32 (\d+)/.exec(out || '');
+    if (err || !m) return;
+    const nid = Number(m[1]);
+    if (!host.pending.has(p.requestId)) return closeNotice(null, nid); // answered meanwhile
+    notices.set(nid, { hostId: host.id, requestId: p.requestId });
+    noticeByReq.set(p.requestId, nid);
+  });
+}
+
+function onNoticeAction(nid, key) {
+  const n = notices.get(nid);
+  if (!n) return;
+  if (key === 'default') { if (appHooks.openChat) appHooks.openChat(n.hostId); return; }
+  const h = hosts.get(n.hostId);
+  if (h && h.pending.has(n.requestId)) h.answer(n.requestId, key === 'always' ? 'always' : key === 'allow' ? 'allow' : 'deny');
+  closeNotice(n.requestId);
+}
+
+function closeNotice(requestId, nidGiven) {
+  const nid = nidGiven != null ? nidGiven : noticeByReq.get(requestId);
+  if (nid == null) return;
+  if (requestId != null) noticeByReq.delete(requestId);
+  notices.delete(nid);
+  execFile('gdbus', ['call', '--session', '--dest', 'org.freedesktop.Notifications', '--object-path', '/org/freedesktop/Notifications',
+    '--method', 'org.freedesktop.Notifications.CloseNotification', String(nid)], { env: dbusEnv(), timeout: 5000 }, () => {});
+}
+
 // ---------------------------------------------------------------- hosted claude processes
 
 const hosts = new Map(); // sessionId -> Host
@@ -713,7 +813,7 @@ class Host {
   finish(code) {
     if (this.status === 'exited') return;
     this.status = 'exited';
-    for (const id of this.pending.keys()) this.emit({ t: 'perm_done', requestId: id });
+    for (const id of this.pending.keys()) { this.emit({ t: 'perm_done', requestId: id }); closeNotice(id); }
     this.pending.clear();
     this.emit({ t: 'status', state: 'exited' });
     if (hosts.get(this.id) === this) hosts.delete(this.id);
@@ -794,6 +894,7 @@ class Host {
         };
         this.pending.set(evt.request_id, p);
         this.emit({ t: 'perm', ...p, input: shrinkInput(r.input) });
+        notifyPermission(this, p);
       } else {
         this.write({ type: 'control_response', response: { subtype: 'error', request_id: evt.request_id, error: `Unsupported request: ${r.subtype}` } });
       }
@@ -801,6 +902,7 @@ class Host {
     }
     if (evt.type === 'control_cancel_request') {
       this.pending.delete(evt.request_id);
+      closeNotice(evt.request_id);
       this.emit({ t: 'perm_done', requestId: evt.request_id });
       return;
     }
@@ -817,6 +919,7 @@ class Host {
     const p = this.pending.get(requestId);
     if (!p) return false;
     this.pending.delete(requestId);
+    closeNotice(requestId);
     let response;
     if (behavior === 'deny') {
       response = { behavior: 'deny', message: extra.message || 'The user denied this action from Claude Hub.' };
@@ -1001,6 +1104,13 @@ async function api(req, res, url) {
     return json(res, 200, { home: os.homedir(), dirs });
   }
 
+  if (method === 'POST' && parts[1] === 'presence') {
+    // which chats the Claude Hub window is showing, and whether it has focus
+    const b = await body(req);
+    presence = { focused: !!b.focused, chats: Array.isArray(b.chats) ? b.chats.map(String).slice(0, 8) : [], at: Date.now() };
+    return json(res, 200, { ok: true });
+  }
+
   if (parts[1] === 'quick' && parts[2] && /^[\w-]+$/.test(parts[2])) {
     const key = parts[2];
     if (method === 'GET') return json(res, 200, { items: quick[key] || [] });
@@ -1059,23 +1169,38 @@ async function api(req, res, url) {
     const root = fs.existsSync(UPLOAD_DIR) ? fs.realpathSync(UPLOAD_DIR) : UPLOAD_DIR;
     if (!real.startsWith(root + path.sep)) return json(res, 403, { error: 'Forbidden' });
     const ext = path.extname(real).toLowerCase();
-    const type = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp', '.svg': 'image/svg+xml' }[ext] || 'application/octet-stream';
-    res.writeHead(200, { 'content-type': type, 'cache-control': 'private, max-age=86400', 'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'", 'x-content-type-options': 'nosniff' });
+    const IMG = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp', '.svg': 'image/svg+xml', '.bmp': 'image/bmp', '.avif': 'image/avif' };
+    // text-like files are sent as plain text (never rendered as HTML) for the in-app viewer
+    const TEXT = /^\.(txt|md|markdown|csv|tsv|json|jsonl|log|ya?ml|toml|ini|xml|html?|css|js|mjs|cjs|ts|tsx|jsx|py|rb|go|rs|java|kt|c|h|cc|cpp|hpp|cs|php|sh|bash|zsh|sql|env|conf|cfg|srt|vtt)$/;
+    const type = IMG[ext] || (ext === '.pdf' ? 'application/pdf' : TEXT.test(ext) ? 'text/plain; charset=utf-8' : 'application/octet-stream');
+    const headers = { 'content-type': type, 'cache-control': 'private, max-age=86400', 'x-content-type-options': 'nosniff' };
+    // PDFs open in the browser's PDF viewer, which a locked-down CSP would block
+    if (type !== 'application/pdf') headers['content-security-policy'] = "default-src 'none'; style-src 'unsafe-inline'";
+    res.writeHead(200, headers);
     fs.createReadStream(real).pipe(res);
     return;
   }
 
   if (method === 'POST' && parts[1] === 'new') {
     const b = await body(req);
-    const cwd = path.resolve((b.cwd || os.homedir()).replace(/^~(?=$|\/)/, os.homedir()));
-    if (!fs.existsSync(cwd) || !fs.statSync(cwd).isDirectory()) return json(res, 400, { error: `Folder not found: ${cwd}` });
+    // ~ means home; a bare name like "my-project" is taken relative to home, not the app's folder
+    const typed = String(b.cwd || '~').trim().replace(/^~(?=$|\/)/, os.homedir());
+    const cwd = path.resolve(os.homedir(), typed);
+    let created = false;
+    if (!fs.existsSync(cwd)) {
+      // starting a chat in a folder that doesn't exist yet: create it
+      try { fs.mkdirSync(cwd, { recursive: true }); created = true; }
+      catch (e) { return json(res, 400, { error: `Couldn't create ${cwd}: ${e.code === 'EACCES' ? 'permission denied' : e.message}` }); }
+    } else if (!fs.statSync(cwd).isDirectory()) {
+      return json(res, 400, { error: `${cwd} is a file, not a folder` });
+    }
     if (!b.text || !b.text.trim()) return json(res, 400, { error: 'Empty message' });
     const id = crypto.randomUUID();
     const host = new Host({ id, cwd, permissionMode: b.permissionMode, model: b.model, effort: b.effort, temporary: !!b.temporary });
     hosts.set(id, host);
     host.send(b.text);
     broadcastSessions(true);
-    return json(res, 200, { id });
+    return json(res, 200, { id, cwd, created });
   }
 
   if (parts[1] === 'sessions' && parts[2]) {
@@ -1201,6 +1326,20 @@ async function api(req, res, url) {
       return json(res, 200, { ok: true, trashed });
     }
 
+    if (method === 'POST' && action === 'open-folder') {
+      // open this chat's folder in the desktop's file manager
+      const m = sessions.get(id), h = hosts.get(id), term = terminalLive.get(id);
+      const dir = folderFor[id] || (h && h.cwd) || (m && m.cwd) || (term && term.cwd);
+      if (!dir) return json(res, 404, { error: 'This chat has no folder' });
+      if (!isDir(dir)) return json(res, 404, { error: `${dir} no longer exists` });
+      try {
+        const child = spawn('xdg-open', [dir], { detached: true, stdio: 'ignore', env: dbusEnv() });
+        child.on('error', () => {});
+        child.unref();
+      } catch (e) { return json(res, 500, { error: `Couldn't open a file manager: ${e.message}` }); }
+      return json(res, 200, { ok: true, dir });
+    }
+
     if (method === 'POST' && action === 'release') {
       const h = hosts.get(id);
       if (h) h.stop();
@@ -1236,6 +1375,8 @@ const server = http.createServer(async (req, res) => {
 });
 
 function stopHosts() {
+  if (noticeMonitor) { try { noticeMonitor.kill(); } catch { /* gone */ } }
+  for (const nid of [...notices.keys()]) closeNotice(null, nid);
   for (const h of hosts.values()) { try { h.proc.kill('SIGTERM'); } catch { /* gone */ } }
 }
 
@@ -1261,7 +1402,7 @@ async function start() {
   });
 }
 
-module.exports = { start, stopHosts, PORT };
+module.exports = { start, stopHosts, PORT, setOpenChat: fn => { appHooks.openChat = fn; } };
 
 // `node server.js` runs standalone; the desktop app requires this file and calls start().
 if (require.main === module) {

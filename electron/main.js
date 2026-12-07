@@ -33,6 +33,14 @@ async function ensureServer() {
   process.env.PORT = String(PORT);
   ownServer = require(path.join(__dirname, '..', 'server.js'));
   await ownServer.start();
+  // clicking a permission notification brings that chat to the front
+  ownServer.setOpenChat(id => {
+    if (!win) createWindow();
+    if (win.isMinimized()) win.restore();
+    win.show();
+    win.focus();
+    win.webContents.executeJavaScript(`location.hash = ${JSON.stringify('#/s/' + id)}`).catch(() => {});
+  });
 }
 
 // ------------------------------------------------------------------ window
@@ -60,7 +68,7 @@ function createWindow() {
     show: false,
     autoHideMenuBar: true,
     backgroundColor: nativeTheme.shouldUseDarkColors ? '#262624' : '#faf9f5',
-    webPreferences: { contextIsolation: true, sandbox: true, spellcheck: true },
+    webPreferences: { contextIsolation: true, sandbox: true, spellcheck: true, plugins: true }, // plugins: the built-in PDF viewer
   });
   if (b.maximized) win.maximize();
   win.loadURL(`${URL_BASE}/`);

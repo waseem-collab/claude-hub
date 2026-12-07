@@ -205,7 +205,7 @@ function renderSidebar() {
       const add = g.cwd ? `<button type="button" class="icon-btn xs g-new" data-cwd="${esc(g.cwd)}" title="New chat in ${esc(home(g.cwd))}" aria-label="New chat in this folder"><svg viewBox="0 0 16 16" width="12" height="12"><path d="M8 3v10M3 8h10" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg></button>` : '';
       return `<div class="sb-group${closed ? ' closed' : ''}" data-key="${esc(g.key)}">
         <div class="g-head"><button type="button" class="g-toggle" title="${esc(g.title || g.label)}" aria-expanded="${!closed}">${CHEV}<span class="g-label">${esc(g.label)}</span>${g.hint ? `<span class="g-hint">${esc(g.hint)}</span>` : ''}<span class="g-count">${g.items.length}</span></button>${add}</div>
-        <ul>${closed ? '' : g.items.map(row).join('')}</ul>
+        <ul>${(closed ? g.items.filter(isLive) : g.items).map(row).join('')}</ul>
       </div>`;
     }).join('');
   }
@@ -347,6 +347,7 @@ function renderChrome() {
   if ($('#title')) $('#title').textContent = s ? s.title : 'Loading…';
   document.title = (s ? s.title : 'Session') + ' · Claude Hub';
   $('#cwd-chip').textContent = s && s.cwd ? home(s.cwd) : '';
+  $('#open-folder-btn').hidden = !(s && s.cwd);
   $('#resume-btn').hidden = !s;
   const hostSt = state.hostStatus && state.hostStatus !== 'exited' ? state.hostStatus : null;
   $('#release-btn').hidden = !hostSt;
@@ -1076,21 +1077,42 @@ const fmtSize = n => (n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(
 const FILE_ICON = '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M4 1.8h5l3 3v9.4H4z M9 1.8v3h3" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/></svg>';
 
 // A user message bubble; "[Attached file: …]" lines become file chips / image thumbnails.
+// Lines starting with "> " (from the Quote button) show as a quote block; the rest as plain text.
+function renderQuotedText(el, text) {
+  el.textContent = '';
+  const lines = String(text).split('\n');
+  let i = 0;
+  while (i < lines.length) {
+    const isQuote = /^>\s?/.test(lines[i]);
+    const chunk = [];
+    while (i < lines.length && /^>\s?/.test(lines[i]) === isQuote) chunk.push(isQuote ? lines[i].replace(/^>\s?/, '') : lines[i]), i++;
+    if (isQuote) {
+      const q = document.createElement('blockquote');
+      q.className = 'user-quote';
+      q.textContent = chunk.join('\n');
+      el.appendChild(q);
+    } else {
+      const t = chunk.join('\n').replace(/^\n+|\n+$/g, '');
+      if (t) el.appendChild(document.createTextNode(t));
+    }
+  }
+}
+
 function userBubble(text) {
   const files = [...String(text).matchAll(ATTACH_RE)].map(m => m[1]);
   const body = String(text).replace(ATTACH_RE, '').trim();
   const el = document.createElement('div');
   el.className = 'msg user';
   el.innerHTML = '<div class="user-bubble"><span class="avatar">D</span><div class="user-col"><div class="user-files"></div><div class="user-text"></div></div></div>';
-  $('.user-text', el).textContent = body;
+  renderQuotedText($('.user-text', el), body);
   if (!body) $('.user-text', el).hidden = true;
   const box = $('.user-files', el);
   for (const p of files) {
     const name = p.split('/').pop();
     if (IMG_EXT.test(p) && p.includes('/claude-hub/uploads/')) {
-      box.insertAdjacentHTML('beforeend', `<a class="file-thumb" href="${fileUrl(p)}" target="_blank" rel="noopener" title="${esc(name)}"><img src="${fileUrl(p)}" alt="${esc(name)}" loading="lazy"></a>`);
+      box.insertAdjacentHTML('beforeend', `<button type="button" class="file-thumb" data-path="${esc(p)}" title="Open ${esc(name)}"><img src="${fileUrl(p)}" alt="${esc(name)}" loading="lazy"></button>`);
     } else {
-      box.insertAdjacentHTML('beforeend', `<span class="file-chip" title="${esc(p)}">${FILE_ICON}<span>${esc(name)}</span></span>`);
+      box.insertAdjacentHTML('beforeend', `<button type="button" class="file-chip" data-path="${esc(p)}" title="Open ${esc(name)}">${FILE_ICON}<span>${esc(name)}</span></button>`);
     }
   }
   if (!files.length) box.remove();
@@ -1158,7 +1180,8 @@ $('#composer').addEventListener('submit', async e => {
     const cwd = $('#cwd-input').value.trim() || $('#cwd-input').placeholder;
     try {
       const r = await api('/new', { body: { cwd, text, permissionMode, model, effort, temporary: state.temporary } });
-      pref.set('cwd', cwd);
+      pref.set('cwd', r.cwd || cwd);
+      if (r.created) toast(`Created folder ${home(r.cwd)}`);
       if (quickText == null) { input.value = ''; clearAttachments(); autosize(); updateSend(); }
       // the New chat screen's bubbles carry over to the chat it starts
       if (quickBubbles.length) api(`/quick/${r.id}`, { method: 'PUT', body: { items: quickBubbles } }).catch(() => {});
@@ -1235,6 +1258,11 @@ $('#model').addEventListener('change', async e => {
 // ------------------------------------------------------------------ header actions, sidebar, theme
 
 $('#cwd-chip').onclick = () => { const s = currentSession(); if (s && s.cwd) copy(s.cwd, 'Path copied'); };
+$('#open-folder-btn').onclick = async () => {
+  if (!state.current) return;
+  try { const r = await api(`/sessions/${state.current}/open-folder`, { body: {} }); toast(`Opened ${home(r.dir)}`); }
+  catch (e) { toast(e.message, true); }
+};
 $('#resume-btn').onclick = () => {
   const s = currentSession();
   if (s) copy(`cd ${JSON.stringify(s.cwd || '.')} && claude --resume ${s.id}`, 'Resume command copied');
@@ -1449,6 +1477,7 @@ function renderAttachments() {
     el.innerHTML = (a.preview ? `<img src="${a.preview}" alt="">` : `<span class="att-ico">${FILE_ICON}</span>`) +
       `<span class="att-meta"><span class="att-name">${esc(a.name)}</span><span class="att-sub">${a.error ? esc(a.error) : a.uploading ? 'Uploading…' : fmtSize(a.size)}</span></span>` +
       '<button type="button" class="att-x" aria-label="Remove">✕</button>';
+    el.addEventListener('click', e => { if (!e.target.closest('.att-x') && (a.path || a.preview)) openViewer(a.path, a.name, a.preview); });
     $('.att-x', el).onclick = () => {
       state.attachments = state.attachments.filter(x => x !== a);
       if (a.preview) URL.revokeObjectURL(a.preview);
@@ -1547,6 +1576,7 @@ function makePane(id) {
 }
 
 function setFocus(i) {
+  setTimeout(sendPresence, 0);
   split.focus = Math.max(0, Math.min(i, split.panes.length - 1));
   split.panes.forEach((p, j) => { p.el.classList.toggle('focused', j === split.focus); toPane(p, { hub: 'focused', on: j === split.focus }); });
   renderSidebar();
@@ -1762,6 +1792,167 @@ function editQuick(i) {
   ta.focus();
 }
 
+// ------------------------------------------------------------------ file viewer
+
+// Attached files open inside the app (not in the browser): images, PDFs and text/code files.
+const VIEW_IMG = /\.(png|jpe?g|gif|webp|svg|bmp|avif)$/i;
+const VIEW_PDF = /\.pdf$/i;
+const VIEW_TEXT = /\.(txt|md|markdown|csv|tsv|json|jsonl|log|ya?ml|toml|ini|xml|html?|css|js|mjs|cjs|ts|tsx|jsx|py|rb|go|rs|java|kt|c|h|cc|cpp|hpp|cs|php|sh|bash|zsh|sql|env|conf|cfg|srt|vtt)$/i;
+
+async function openViewer(p, name, localUrl) {
+  name = name || String(p).split('/').pop();
+  const v = $('#viewer');
+  $('.vw-name', v).textContent = name;
+  $('.vw-path', v).textContent = p ? home(p) : '';
+  $('.vw-copy', v).hidden = !p;
+  $('.vw-copy', v).onclick = () => copy(p, 'Path copied');
+  const body = $('.vw-body', v);
+  body.innerHTML = '';
+  const url = localUrl || (p ? fileUrl(p) : '');
+  if (VIEW_IMG.test(name)) {
+    body.innerHTML = `<img class="vw-img" alt="">`;
+    $('.vw-img', body).src = url;
+  } else if (VIEW_PDF.test(name) && url) {
+    body.innerHTML = `<iframe class="vw-frame" title="${esc(name)}"></iframe>`;
+    $('.vw-frame', body).src = url;
+  } else if (VIEW_TEXT.test(name) && url) {
+    body.innerHTML = '<pre class="vw-text">Loading…</pre>';
+    try {
+      const r = await fetch(url);
+      if (!r.ok) throw new Error(r.status === 403 ? 'This file is outside the uploads folder' : `HTTP ${r.status}`);
+      const text = await r.text();
+      $('.vw-text', body).textContent = text.length > 2e6 ? text.slice(0, 2e6) + '\n\n… (file truncated in preview)' : text;
+    } catch (e) { $('.vw-text', body).textContent = `Couldn't open the file: ${e.message}`; }
+  } else {
+    body.innerHTML = `<div class="vw-none">${FILE_ICON}<b></b><span>This kind of file can't be previewed here. Claude can still read it.</span></div>`;
+    $('.vw-none b', body).textContent = name;
+  }
+  v.hidden = false;
+  $('.vw-close', v).focus();
+}
+
+function closeViewer() {
+  const v = $('#viewer');
+  v.hidden = true;
+  $('.vw-body', v).innerHTML = '';
+}
+
+$('#viewer').addEventListener('click', e => { if (e.target.id === 'viewer' || e.target.closest('.vw-close')) closeViewer(); });
+document.addEventListener('keydown', e => { if (e.key === 'Escape' && !$('#viewer').hidden) { e.preventDefault(); closeViewer(); } }, true);
+$('#thread').addEventListener('click', e => {
+  const f = e.target.closest('.file-thumb[data-path], .file-chip[data-path]');
+  if (f) { e.preventDefault(); openViewer(f.dataset.path); }
+});
+
+// ------------------------------------------------------------------ resizable left panel
+
+const SB_DEFAULT = 288, SB_MIN = 220, SB_MAX = 560;
+function setSidebarWidth(w, save) {
+  w = Math.round(Math.max(SB_MIN, Math.min(SB_MAX, Math.min(w, window.innerWidth - 360))));
+  document.documentElement.style.setProperty('--sb-w', `${w}px`);
+  if (save) pref.set('sbw', String(w));
+}
+setSidebarWidth(Number(pref.get('sbw', SB_DEFAULT)) || SB_DEFAULT);
+{
+  const handle = $('.sb-resizer');
+  handle.addEventListener('pointerdown', e => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    handle.setPointerCapture(e.pointerId);
+    document.body.classList.add('sb-resizing');
+    const left = $('#sidebar').getBoundingClientRect().left;
+    const move = ev => setSidebarWidth(ev.clientX - left, false);
+    const up = ev => {
+      handle.releasePointerCapture(e.pointerId);
+      handle.removeEventListener('pointermove', move);
+      handle.removeEventListener('pointerup', up);
+      document.body.classList.remove('sb-resizing');
+      setSidebarWidth(ev.clientX - left, true);
+    };
+    handle.addEventListener('pointermove', move);
+    handle.addEventListener('pointerup', up);
+  });
+  handle.addEventListener('dblclick', () => setSidebarWidth(SB_DEFAULT, true));
+}
+
+// ------------------------------------------------------------------ presence (for permission notifications)
+
+// Tell the server which chats are on screen and whether this window has focus, so it only
+// sends a desktop notification for a permission request you can't already see.
+let presenceTimer = null;
+function sendPresence() {
+  if (PANE) return; // the window reports for its panes
+  clearTimeout(presenceTimer);
+  presenceTimer = setTimeout(() => {
+    const chats = split.active ? split.panes.map(p => p.id).filter(Boolean) : (state.current ? [state.current] : []);
+    api('/presence', { body: { focused: document.hasFocus() && !document.hidden, chats } }).catch(() => {});
+  }, 150);
+}
+window.addEventListener('focus', sendPresence);
+window.addEventListener('blur', sendPresence);
+document.addEventListener('visibilitychange', sendPresence);
+window.addEventListener('hashchange', sendPresence);
+window.addEventListener('pagehide', () => {
+  try { navigator.sendBeacon(`/api/presence?token=${TOKEN}`, new Blob([JSON.stringify({ focused: false, chats: [] })], { type: 'application/json' })); } catch { /* best effort */ }
+});
+setInterval(sendPresence, 60000);
+
+// ------------------------------------------------------------------ quote selected text
+
+// Select text anywhere in a chat and a "Quote" button appears; it puts the text into the
+// message box as a "> " quote, keeping whatever was already typed.
+const quoteBtn = document.createElement('button');
+quoteBtn.type = 'button';
+quoteBtn.id = 'quote-btn';
+quoteBtn.hidden = true;
+quoteBtn.innerHTML = '<svg viewBox="0 0 16 16" width="13" height="13"><path d="M3 4.5h4v4H5c0 1.5.7 2.3 2 2.6v1.4C4.3 12.2 3 10.5 3 8V4.5zM9 4.5h4v4h-2c0 1.5.7 2.3 2 2.6v1.4C10.3 12.2 9 10.5 9 8V4.5z" fill="currentColor"/></svg><span>Quote</span>';
+document.body.appendChild(quoteBtn);
+
+function selectedChatText() {
+  const sel = window.getSelection();
+  if (!sel || sel.isCollapsed || !sel.rangeCount) return null;
+  const range = sel.getRangeAt(0);
+  const host = range.commonAncestorContainer.nodeType === 1 ? range.commonAncestorContainer : range.commonAncestorContainer.parentElement;
+  if (!host || !host.closest('#thread') || host.closest('textarea, input')) return null;
+  const text = sel.toString().replace(/\u00a0/g, ' ').trim();
+  return text ? { text, rect: range.getBoundingClientRect() } : null;
+}
+
+function placeQuoteButton() {
+  const s = selectedChatText();
+  if (!s) { quoteBtn.hidden = true; return; }
+  quoteBtn.hidden = false;
+  const w = quoteBtn.offsetWidth, h = quoteBtn.offsetHeight;
+  const top = s.rect.top - h - 8 < 56 ? s.rect.bottom + 8 : s.rect.top - h - 8;
+  const left = Math.max(8, Math.min(window.innerWidth - w - 8, s.rect.left + s.rect.width / 2 - w / 2));
+  quoteBtn.style.top = `${top}px`;
+  quoteBtn.style.left = `${left}px`;
+}
+
+function quoteIntoComposer(text) {
+  const quote = text.slice(0, 8000).split('\n').map(l => `> ${l}`).join('\n');
+  const box = $('#input');
+  const before = box.value.replace(/\s+$/, '');
+  box.value = (before ? `${before}\n\n` : '') + `${quote}\n\n`;
+  box.dispatchEvent(new Event('input', { bubbles: true }));
+  box.focus();
+  box.setSelectionRange(box.value.length, box.value.length);
+  box.scrollTop = box.scrollHeight;
+}
+
+document.addEventListener('mouseup', () => setTimeout(placeQuoteButton, 0));
+document.addEventListener('keyup', e => { if (e.shiftKey || e.key === 'Shift') placeQuoteButton(); });
+document.addEventListener('selectionchange', () => { if (!selectedChatText()) quoteBtn.hidden = true; });
+$('#scroller').addEventListener('scroll', () => { if (!quoteBtn.hidden) placeQuoteButton(); }, { passive: true });
+quoteBtn.addEventListener('mousedown', e => e.preventDefault()); // keep the selection while clicking
+quoteBtn.addEventListener('click', () => {
+  const s = selectedChatText();
+  if (!s) return;
+  quoteIntoComposer(s.text);
+  window.getSelection().removeAllRanges();
+  quoteBtn.hidden = true;
+});
+
 // ------------------------------------------------------------------ boot
 
 (async () => {
@@ -1779,4 +1970,5 @@ function editQuick(i) {
     renderSidebar();
     enterSplit(saved.ids.slice(0, MAX_PANES), saved.focus);
   } else route();
+  sendPresence();
 })();
