@@ -621,3 +621,11 @@ body.sb-resizing iframe { pointer-events: none; } /* keep the drag going over sp
 #quote-btn[hidden] { display: none; }
 .user-quote { margin: 2px 0 8px; padding: 2px 0 2px 10px; border-left: 3px solid var(--border-strong); color: var(--muted); white-space: pre-wrap; font-size: 14px; }
 .user-quote:last-child { margin-bottom: 0; }
+
+/* ---------- quote cards above the message box ---------- */
+#quote-tray { display: flex; flex-direction: column; gap: 6px; margin: -2px 0 10px; }
+.quote-card { position: relative; display: flex; align-items: center; gap: 9px; padding: 7px 34px 7px 10px; border-radius: 10px; background: var(--bg); border: 0.5px solid var(--border-strong); font-size: 13px; color: var(--text-2); }
+.qc-bar { align-self: stretch; width: 3px; border-radius: 2px; background: var(--accent); flex: none; }
+.qc-text { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.qc-x { position: absolute; top: 50%; right: 7px; transform: translateY(-50%); width: 20px; height: 20px; border-radius: 50%; border: 0; background: var(--hover); color: var(--muted); font-size: 10px; display: grid; place-items: center; }
+.qc-x:hover { background: var(--active); color: var(--text); }

@@ -52,6 +52,7 @@ const state = {
   dirs: [],
   temporary: false,   // new-chat toggle
   attachments: [],    // { id, name, size, path, uploading, error, preview }
+  quotes: [],         // text quoted with the Quote button, sent ahead of the message
   home: '',
 };
 
@@ -390,7 +391,7 @@ function isBusy() {
 function updateSend() {
   const btn = $('#send');
   const uploading = state.attachments.some(a => a.uploading);
-  const hasText = $('#input').value.trim().length > 0 || state.attachments.some(a => a.path);
+  const hasText = $('#input').value.trim().length > 0 || state.attachments.some(a => a.path) || state.quotes.length > 0;
   const canStop = state.current && (state.hostStatus === 'busy' || state.hostStatus === 'starting');
   btn.classList.toggle('stop', !hasText && !!canStop);
   btn.disabled = (!hasText && !canStop) || (hasText && uploading);
@@ -998,6 +999,7 @@ async function openSession(id) {
   state.current = id;
   if (changed) {
     loadQuick();
+    clearQuotes();
     state.tempEnded = false;
     state.focusGroupFor = id;
     state.items = []; state.start = 0; state.draft = ''; state.activity = '';
@@ -1165,7 +1167,10 @@ $('#composer').addEventListener('submit', async e => {
   state.quickText = null;
   if (quickText == null && state.attachments.some(a => a.uploading)) { toast('Wait for the files to finish uploading'); return; }
   const files = quickText != null ? [] : state.attachments.filter(a => a.path);
-  let text = quickText != null ? quickText : input.value.trim();
+  const typed = quickText != null ? quickText : input.value.trim();
+  const quotes = quickText != null ? [] : state.quotes.slice();
+  // quotes go first as "> " blocks (shown as quote blocks in the sent message), then the reply
+  let text = [...quotes.map(q => q.split('\n').map(l => `> ${l}`).join('\n')), typed].filter(Boolean).join('\n\n');
   if (files.length) text = (text || 'Please look at the attached file' + (files.length > 1 ? 's.' : '.')) + '\n\n' + files.map(a => `[Attached file: ${a.path}]`).join('\n');
   const permissionMode = $('#perm-mode').value;
   const model = $('#model').value;
@@ -1182,7 +1187,7 @@ $('#composer').addEventListener('submit', async e => {
       const r = await api('/new', { body: { cwd, text, permissionMode, model, effort, temporary: state.temporary } });
       pref.set('cwd', r.cwd || cwd);
       if (r.created) toast(`Created folder ${home(r.cwd)}`);
-      if (quickText == null) { input.value = ''; clearAttachments(); autosize(); updateSend(); }
+      if (quickText == null) { input.value = ''; clearAttachments(); clearQuotes(); autosize(); updateSend(); }
       // the New chat screen's bubbles carry over to the chat it starts
       if (quickBubbles.length) api(`/quick/${r.id}`, { method: 'PUT', body: { items: quickBubbles } }).catch(() => {});
       location.hash = `#/s/${r.id}`;
@@ -1194,13 +1199,13 @@ $('#composer').addEventListener('submit', async e => {
   const id = state.current;
   const send = async (mode, folder) => api(`/sessions/${id}/send`, { body: { text, mode, permissionMode, model, effort, folder } });
   const keptFiles = state.attachments.slice();
-  if (quickText == null) { input.value = ''; clearAttachments(); autosize(); }
+  if (quickText == null) { input.value = ''; clearAttachments(); clearQuotes(); autosize(); }
   optimisticUser(text);
   state.hostStatus = state.hostStatus === 'idle' ? 'busy' : state.hostStatus || 'starting';
   renderChrome();
   const restore = () => {
     document.querySelectorAll('.msg.user.optimistic').forEach(x => x.remove());
-    if (quickText == null) { input.value = text.replace(ATTACH_RE, '').trim(); state.attachments = keptFiles; renderAttachments(); autosize(); }
+    if (quickText == null) { input.value = typed; state.attachments = keptFiles; renderAttachments(); state.quotes = quotes; renderQuotes(); autosize(); }
     state.hostStatus = null; renderChrome();
   };
   try {
@@ -1929,16 +1934,30 @@ function placeQuoteButton() {
   quoteBtn.style.left = `${left}px`;
 }
 
+// Quoted text shows as cards above the message box (not inside it) and is sent with the message.
 function quoteIntoComposer(text) {
-  const quote = text.slice(0, 8000).split('\n').map(l => `> ${l}`).join('\n');
-  const box = $('#input');
-  const before = box.value.replace(/\s+$/, '');
-  box.value = (before ? `${before}\n\n` : '') + `${quote}\n\n`;
-  box.dispatchEvent(new Event('input', { bubbles: true }));
-  box.focus();
-  box.setSelectionRange(box.value.length, box.value.length);
-  box.scrollTop = box.scrollHeight;
+  state.quotes.push(text.slice(0, 8000));
+  renderQuotes();
+  $('#input').focus();
 }
+
+function renderQuotes() {
+  const tray = $('#quote-tray');
+  tray.hidden = !state.quotes.length;
+  tray.innerHTML = '';
+  state.quotes.forEach((q, i) => {
+    const card = document.createElement('div');
+    card.className = 'quote-card';
+    card.innerHTML = '<span class="qc-bar"></span><span class="qc-text"></span><button type="button" class="qc-x" aria-label="Remove quote">✕</button>';
+    $('.qc-text', card).textContent = q.replace(/\s+/g, ' ');
+    card.title = q;
+    $('.qc-x', card).onclick = () => { state.quotes.splice(i, 1); renderQuotes(); };
+    tray.appendChild(card);
+  });
+  updateSend();
+}
+
+function clearQuotes() { state.quotes = []; renderQuotes(); }
 
 document.addEventListener('mouseup', () => setTimeout(placeQuoteButton, 0));
 document.addEventListener('keyup', e => { if (e.shiftKey || e.key === 'Shift') placeQuoteButton(); });
